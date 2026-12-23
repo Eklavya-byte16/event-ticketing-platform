@@ -1,0 +1,81 @@
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "5"
+
+services:
+  db:
+    image: postgres:16
+    env_file: .env.prod
+    volumes:
+      - pgdata_prod:/var/lib/postgresql/data
+    restart: unless-stopped
+    logging: *logging
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 120s
+
+  redis:
+    image: redis:7
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+    logging: *logging
+
+  web:
+    build: .
+    command: >
+      sh -c "python manage.py migrate --noinput &&
+      python manage.py collectstatic --noinput &&
+      gunicorn config.wsgi:application --bind 0.0.0.0:8000 --workers 3
+      --access-logfile - --error-logfile -"
+    env_file: .env.prod
+    environment:
+      # Nginx is the only way in and appends the client address: without this every
+      # client would share one rate-limit bucket. It takes precedence over .env.prod.
+      NUM_PROXIES: "1"
+    ports:
+      - "127.0.0.1:8000:8000"
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/api/health/', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 40s
+
+  worker:
+    build: .
+    command: celery -A config worker -l info
+    env_file: .env.prod
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      web:
+        condition: service_healthy
+
+  beat:
+    build: .
+    command: celery -A config beat -l info --schedule=/tmp/celerybeat-schedule
+    env_file: .env.prod
+    restart: unless-stopped
+    logging: *logging
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  pgdata_prod:
